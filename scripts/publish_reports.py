@@ -11,8 +11,9 @@ from urllib.request import getproxies
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from agent.subscription import subscription_workspace
 from config import DATA_DIR, ROOT
-from evals.public_reports import (MAX_BYTES, REPORT_FILE, build_site, filename, make_report,
-                                 report_days, validate_report, write_report)
+from evals.public_reports import (MAX_BYTES, build_site, make_report, read_archive_reports,
+                                 report_days, validate_archive_file, write_report)
+from evals.public_us_forecasts import DIRECTORY as US_DIRECTORY, export_public_us, latest_us_reports
 
 BRANCH = "public-reports"
 
@@ -30,15 +31,7 @@ def command(args, *, data=None, env=None, timeout=90):
 
 
 def read_public_files(root):
-    files = {}
-    for path in sorted((Path(root) / "reports").glob("*.json")):
-        if path.is_symlink() or not REPORT_FILE.fullmatch(path.name) or path.stat().st_size > MAX_BYTES:
-            raise ValueError("待发布目录包含无效报告")
-        report = json.loads(path.read_text(encoding="utf-8"))
-        data = validate_report(report)
-        if filename(report) != path.name:
-            raise ValueError("报告路径与内容身份不符")
-        files["reports/" + path.name] = data
+    files = {relative: data for relative, _, data in read_archive_reports(root)}
     if not files:
         raise ValueError("没有可发布的真实报告")
     return files
@@ -64,14 +57,16 @@ def publish(root, repository, *, deploy=True):
             metadata, name = entry.split(b"\t", 1)
             mode, kind, oid = metadata.split()
             path = name.decode()
-            if mode != b"100644" or kind != b"blob" or not path.startswith("reports/") or not REPORT_FILE.fullmatch(path[8:]):
+            if mode != b"100644" or kind != b"blob":
                 raise ValueError("公开分支包含不属于日报协议的文件")
             if int(command(["git", "cat-file", "-s", oid.decode()])) > MAX_BYTES:
                 raise ValueError("公开报告大小超限")
             data = command(["git", "cat-file", "blob", oid.decode()])
-            validate_report(json.loads(data))
+            validate_archive_file(path, data)
             existing[path] = data
     additions = {path: data for path, data in files.items() if path not in existing}
+    latest_us_reports([json.loads(data) for path, data in (existing | additions).items()
+                       if path.startswith(US_DIRECTORY + "/")])
     if additions:
         with subscription_workspace() as temporary:
             environment = {**os.environ, "GIT_INDEX_FILE": str(temporary / "publication.index")}
@@ -103,6 +98,8 @@ def main():
     export.add_argument("--date")
     export.add_argument("--all-saved-dates", action="store_true")
     export.add_argument("--output", type=Path, default=DATA_DIR / "public-export")
+    export_us = sub.add_parser("export-us", help="导出已有的美股只读预测及已核验评分")
+    export_us.add_argument("--output", type=Path, default=DATA_DIR / "public-export")
     build = sub.add_parser("build")
     build.add_argument("--source", type=Path, default=DATA_DIR / "public-export")
     build.add_argument("--output", type=Path, default=DATA_DIR / "pages-preview")
@@ -118,9 +115,14 @@ def main():
             days = report_days() if args.all_saved_dates else [args.date]
             paths = [write_report(make_report(day), args.output) for day in days]
             output = {"status": "exported", "dates": days, "revisions": len(paths), "orders_submitted": 0}
+        elif args.command == "export-us":
+            reports = export_public_us(args.output)
+            output = {"status": "exported", "us_forecasts": len(reports),
+                      "us_scored": sum(row["score_observed_at"] is not None for row in reports)}
         elif args.command == "build":
             manifest = build_site(args.source, args.output)
-            output = {"status": "built", "dates": [row["date"] for row in manifest["reports"]], "output": str(args.output)}
+            output = {"status": "built", "dates": [row["date"] for row in manifest["reports"]],
+                      "us_dates": [row["date"] for row in manifest["us_forecasts"]], "output": str(args.output)}
         else:
             output = publish(args.source, args.repo, deploy=not args.no_deploy)
         print(json.dumps(output, ensure_ascii=False, indent=2))

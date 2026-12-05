@@ -13,6 +13,8 @@ from config import MARKETS, LOG_DIR
 from evals.experiments import canonical_hash
 from evals.trading_view import PRICE_CACHE, _journal, analysis_logs, build_view, read_ledger, render_html
 from evals.metrics import uses_synthetic_data
+from evals.public_us_forecasts import (DIRECTORY as US_DIRECTORY, latest_us_reports, public_us_filename,
+                                      render_archive, validate_public_us)
 from scripts.check_repository_secrets import scan_content
 from servers.data_quality import market_zone, event_time, market_close
 
@@ -282,28 +284,49 @@ def write_report(report, root):
     return path
 
 
+def validate_archive_file(relative, content):
+    directory, _, name = relative.partition("/")
+    if (directory not in {"reports", US_DIRECTORY} or not REPORT_FILE.fullmatch(name)
+            or len(content) > MAX_BYTES):
+        raise ValueError("公开报告路径或大小无效")
+    report = json.loads(content)
+    if directory == US_DIRECTORY:
+        encoded, expected = validate_public_us(report), public_us_filename(report)
+    else:
+        encoded, expected = validate_report(report), filename(report)
+    if name != expected:
+        raise ValueError("报告路径与内容身份不符")
+    return report, encoded
+
+
+def read_archive_reports(root):
+    for directory in ("reports", US_DIRECTORY):
+        folder = Path(root) / directory
+        if folder.is_symlink():
+            raise ValueError("公开输入不能使用符号链接")
+        for path in sorted(folder.glob("*.json")):
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
+                raise ValueError("公开报告路径或大小无效")
+            relative = f"{directory}/{path.name}"
+            report, encoded = validate_archive_file(relative, path.read_bytes())
+            yield relative, report, encoded
+
+
 def build_site(source, output):
     source, output = Path(source).resolve(), Path(output).resolve()
     if output == source or source in output.parents:
         raise ValueError("站点输出须与公开输入目录分开")
-    if (source / "reports").is_symlink():
-        raise ValueError("公开输入不能使用符号链接")
     if output.exists():
         for existing in output.rglob("*"):
             relative = existing.relative_to(output).as_posix()
-            generated = relative in {"index.html", "manifest.json", ".nojekyll"} or re.fullmatch(r"reports/\d{4}-\d{2}-\d{2}\.html", relative)
+            generated = relative in {"index.html", "us.html", "manifest.json", ".nojekyll"} or re.fullmatch(r"reports/\d{4}-\d{2}-\d{2}\.html", relative)
             if existing.is_symlink() or (existing.is_file() and not generated):
                 raise ValueError("输出目录包含非站点文件，拒绝混入部署包")
     output.mkdir(parents=True, exist_ok=True)
-    reports = []
-    for path in sorted((source / "reports").glob("*.json")):
-        if path.is_symlink() or not REPORT_FILE.fullmatch(path.name) or path.stat().st_size > MAX_BYTES:
-            raise ValueError("报告路径/大小无效")
-        report = json.loads(path.read_text(encoding="utf-8"))
-        validate_report(report)
-        if path.name != filename(report):
-            raise ValueError("文件名与内容身份不符")
-        reports.append(report)
+    reports, us_revisions = [], []
+    for relative, report, _ in read_archive_reports(source):
+        (us_revisions if relative.startswith(US_DIRECTORY + "/") else reports).append(report)
+    us_reports = latest_us_reports(us_revisions)
     latest = {}
     for report in sorted(reports, key=lambda row: (row["published_at"], row["content_hash"])):
         latest[report["report_date"]] = report
@@ -320,10 +343,16 @@ def build_site(source, output):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(html, encoding="utf-8")
         entries.append({"date": day, "href": "reports/" + day + ".html", "price_date": report["price_date"], "analysis_date": report["analysis_date"], "mode": label})
-    manifest = {"schema": VERSION, "reports": entries, "revision_count": len(reports)}
+    manifest = {"schema": VERSION, "reports": entries, "revision_count": len(reports),
+                "us_forecasts": [{"date": row["target_session"], "reference_date": row["reference_session"],
+                                  "status": "scored" if row["score_observed_at"] else "pending",
+                                  "href": "us.html#day-" + row["target_session"]} for row in us_reports]}
     encoded = json.dumps(manifest, ensure_ascii=False).replace("<", "\\u003c")
-    template = Path(__file__).resolve().parent.parent / "dashboard" / "templates" / "archive.html"
-    (output / "index.html").write_text(template.read_text(encoding="utf-8").replace("__ARCHIVE_DATA__", encoded), encoding="utf-8")
+    templates = Path(__file__).resolve().parent.parent / "dashboard" / "templates"
+    template = (templates / "archive.html").read_text(encoding="utf-8")
+    (output / "index.html").write_text(template.replace("__ARCHIVE_DATA__", encoded), encoding="utf-8")
+    us_template = (templates / "us_archive.html").read_text(encoding="utf-8")
+    (output / "us.html").write_text(render_archive(us_reports, us_template), encoding="utf-8")
     (output / "manifest.json").write_text(encoded, encoding="utf-8")
     (output / ".nojekyll").write_text("", encoding="utf-8")
     return manifest
