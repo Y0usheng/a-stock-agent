@@ -20,6 +20,8 @@ Pages工作流也在main更新、手动触发及工作日17:20（上海时间，
 
 ## 按日期查看
 
+[美股预测与复盘](https://y0usheng.github.io/a-stock-agent/us.html)按纽约目标交易日展示冻结时间、参考收盘价、预测方向和置信度。真实收盘价到齐后，同一天以新版本展示实际方向及命中结果。公开字段由独立白名单限定，生成过程只读取已冻结预测及评分回执。
+
 主页有日期选择、前后切换和 `?date=YYYY-MM-DD` 分享链接。每页分别显示报告日期、股价日期、最近公司分析日期及只分析/模拟账本/待确认状态；股价落后会提示。当天没有新的公司分析时仍显示最近实际分析的日期。
 
 日期列表默认只展示最近3个报告日，点击“全部历史”可展开；旧日期分享链接会自动展开并定位，收起时若当前日期已超出最近3份则返回最新报告。这只改变网页展示，不删除GitHub历史、本机决策、原始证据、账本或学习记录，不影响后续分析。公开日报经过字段筛选，不能代替本机完整档案或用于恢复全部研究状态。
@@ -36,6 +38,10 @@ python -m http.server 5101 --bind 127.0.0.1 --directory data/pages-preview
 
 # 日常发布；先在本机完成分析/模拟交易与真实股价刷新
 .venv\Scripts\python scripts/publish_reports.py export --date 2026-10-29
+.venv\Scripts\python scripts/publish_reports.py publish
+
+# 导出本机已有的全部美股预测及评分，再发布到同一公开归档
+.venv\Scripts\python scripts/publish_reports.py export-us
 .venv\Scripts\python scripts/publish_reports.py publish
 
 # 已有日循环的集成入口：正式模拟模式，随后刷新、导出并请求部署

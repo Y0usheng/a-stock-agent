@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>美股预测与复盘</title>
+<style>
+:root{color-scheme:dark;--bg:#10141c;--panel:#181e29;--line:#39475d;--text:#e9edf5;--muted:#a8b6cb;--accent:#8ab5ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1040px;margin:auto;padding:32px 24px 48px}
+a{color:var(--accent);text-underline-offset:3px}
+nav{display:flex;flex-wrap:wrap;gap:8px 18px}
+h1{margin:12px 0 4px;font-size:clamp(25px,5vw,38px);line-height:1.25}
+p{margin:8px 0;color:var(--muted)}
+.stats{margin:14px 0;font-weight:600;color:var(--text)}
+.dates{padding:12px 0 20px}
+.report{scroll-margin-top:12px;margin-bottom:14px;padding:18px;background:var(--panel);border:1px solid var(--line);border-radius:10px}
+.report-heading{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+.report-heading h2{margin:0;font-size:21px;font-variant-numeric:tabular-nums}
+.report-heading span{color:var(--accent);font-size:14px}
+.table-scroll{overflow-x:auto;margin-top:13px}
+table{width:100%;min-width:620px;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+thead th{color:var(--muted);font-weight:500}
+footer{margin-top:20px;color:var(--muted)}
+@media(max-width:570px){main{padding:18px 14px 30px}.report{padding:13px}.report p{font-size:14px}}
+</style>
+</head>
+<body>
+<main>
+<nav aria-label="市场报告"><a href="index.html">← A 股公开日报</a></nav>
+<header>
+<h1>美股预测与复盘</h1>
+<p>记录 NVDA、AMD、MSFT 的开盘前冻结预测及收盘后评分。交易日采用纽约日期，具体时刻采用北京时间，价格单位为美元。</p>
+<p>预测和实际方向都以目标日收盘价相对冻结参考价的变化为准。基线沿用参考日的涨跌方向。</p>
+<p class="stats">__US_STATS__</p>
+</header>
+<nav aria-label="目标交易日" class="dates">__US_DATES__</nav>
+__US_CARDS__
+<footer>行情来源为 Nasdaq 历史日线。美股仅记录研究预测，提交订单数为 0。</footer>
+</main>
+</body>
+</html>

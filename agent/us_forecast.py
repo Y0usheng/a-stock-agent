@@ -64,22 +64,32 @@ def validate_lock(forecast, locked_at):
         raise ValueError('美股预测必须在目标日开盘前冻结')
 
 
+def load_forecast(path, log_dir=LOG_DIR):
+    """Read a report whose frozen inputs match the forecast being scored or exported."""
+    if path.is_symlink():
+        raise ValueError('美股预测报告路径无效')
+    d = json.loads(path.read_text(encoding='utf-8'))
+    f = d['us_forecast']
+    dataset = d['input_dataset']
+    if (path != forecast_path(f['target_session'], log_dir) or d['market'] != 'us'
+            or d['execution_mode'] != 'shadow' or d['execution']['orders_submitted'] != 0
+            or f['protocol'] != VERSION or d['data_sources'] != [PRICE_SOURCE]
+            or d['dataset_fingerprint'] != canonical_hash(dataset)
+            or dataset['news_screen']['forecast'] != {key: value for key, value in f.items() if key != 'locked_at'}
+            or {row['symbol']: row['close'] for row in dataset['snapshot']}
+            != {symbol: row['close'] for symbol, row in f['references'].items()}):
+        raise ValueError('美股预测记录未通过身份核验')
+    validate_lock(f, f['locked_at'])
+    return d
+
+
 def settle_forecasts(histories, observed_at, *, log_dir=LOG_DIR, outcomes=OUTCOMES):
     now = event_time(observed_at, 'us')
     actual = {s: {row['date']: row['close'] for row in rows} for s, rows in histories.items()}
     for p in sorted((log_dir / 'shadow').glob('*.us-forecast-v2.us.json')):
-        d = json.loads(p.read_text(encoding='utf-8'))
+        d = load_forecast(p, log_dir)
         f = d['us_forecast']
         day = f['target_session']
-        dataset = d['input_dataset']
-        if (p != forecast_path(day, log_dir) or d['market'] != 'us' or d['execution_mode'] != 'shadow'
-                or d['execution']['orders_submitted'] != 0 or f['protocol'] != VERSION
-                or d['data_sources'] != [PRICE_SOURCE] or d['dataset_fingerprint'] != canonical_hash(dataset)
-                or dataset['news_screen']['forecast'] != {key: value for key, value in f.items() if key != 'locked_at'}
-                or {row['symbol']: row['close'] for row in dataset['snapshot']}
-                != {symbol: row['close'] for symbol, row in f['references'].items()}):
-            raise ValueError('美股预测记录未通过身份核验')
-        validate_lock(f, f['locked_at'])
         output = outcomes / f'{day}.json'
         if output.exists() or now < event_time(f['target_close_at'], 'us'):
             continue
