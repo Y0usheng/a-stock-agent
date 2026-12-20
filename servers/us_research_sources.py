@@ -1,4 +1,4 @@
-"""Public exchange prices and timestamped issuer releases for US research."""
+"""Public daily prices and timestamped issuer releases for US research."""
 from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html import unescape
@@ -11,6 +11,8 @@ from xml.etree import ElementTree
 import requests
 
 PRICE_SOURCE = 'Nasdaq historical daily OHLCV'
+BACKUP_PRICE_SOURCE = 'Stock Analysis historical daily OHLCV'
+PRICE_SOURCES = {PRICE_SOURCE: 'Nasdaq', BACKUP_PRICE_SOURCE: 'Stock Analysis'}
 ISSUER_FEEDS = {
     'NVDA': ('NVIDIA Newsroom', 'https://nvidianews.nvidia.com/releases.xml'),
     'AMD': ('AMD Investor Relations', 'https://ir.amd.com/news-events/press-releases/rss'),
@@ -22,8 +24,8 @@ _HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
             'Referer': 'https://www.nasdaq.com/', 'Accept': '*/*'}
 
 
-def _public_body(url, *, params=None, size=1_000_000):
-    with requests.get(url, params=params, headers=_HEADERS, timeout=(5, 12),
+def _public_body(url, *, params=None, size=1_000_000, headers=_HEADERS):
+    with requests.get(url, params=params, headers=headers, timeout=(5, 12),
                       stream=True, allow_redirects=False) as response:
         response.raise_for_status()
         if response.status_code != 200:
@@ -36,26 +38,34 @@ def _public_body(url, *, params=None, size=1_000_000):
         return bytes(data)
 
 
+def _daily_bars(rows, session, days, require_session):
+    result = {}
+    for day, prices, volume in rows:
+        if date.fromisoformat(day).isoformat() != day or day > session or day in result:
+            raise ValueError('Unexpected or duplicate daily session')
+        if (type(volume) is not int or volume <= 0
+                or any(type(v) not in (float, int) or not math.isfinite(v) or v <= 0 for v in prices.values())
+                or prices['low'] > min(prices['open'], prices['close'])
+                or prices['high'] < max(prices['open'], prices['close'])):
+            raise ValueError('Invalid daily bar')
+        result[day] = {'date': day, **prices, 'volume': volume}
+    ordered = [result[day] for day in sorted(result)]
+    if len(ordered) < 60 or (require_session and ordered[-1]['date'] != session):
+        raise ValueError('Prices do not cover the required closed trading session')
+    return ordered[-days:]
+
+
 def parse_nasdaq_bars(value, symbol, session, days=120, *, require_session=True):
     data = value.get('data') or {}
     if data.get('symbol') != symbol:
         raise ValueError('Nasdaq symbol mismatch')
-    result = {}
+    rows = []
     for row in (data.get('tradesTable') or {}).get('rows') or []:
         day = datetime.strptime(row['date'], '%m/%d/%Y').date().isoformat()
-        if day > session or day in result:
-            raise ValueError('Unexpected or duplicate Nasdaq session')
         prices = {k: float(row[k].replace('$', '').replace(',', '')) for k in ('open', 'high', 'low', 'close')}
         volume = int(row['volume'].replace(',', ''))
-        if (volume <= 0 or any(not math.isfinite(v) or v <= 0 for v in prices.values())
-                or prices['low'] > min(prices['open'], prices['close'])
-                or prices['high'] < max(prices['open'], prices['close'])):
-            raise ValueError('Invalid Nasdaq daily bar')
-        result[day] = {'date': day, **prices, 'volume': volume}
-    ordered = [result[day] for day in sorted(result)]
-    if len(ordered) < 60 or (require_session and ordered[-1]['date'] != session):
-        raise ValueError('Nasdaq prices do not cover the required closed trading session')
-    return ordered[-days:]
+        rows.append((day, prices, volume))
+    return _daily_bars(rows, session, days, require_session)
 
 
 def nasdaq_bars(symbol, session, *, require_session=True):
@@ -66,6 +76,42 @@ def nasdaq_bars(symbol, session, *, require_session=True):
     params = {'assetclass': 'stocks', 'fromdate': start.isoformat(), 'todate': session, 'limit': 365}
     data = json.loads(_public_body(f'https://api.nasdaq.com/api/quote/{symbol}/historical', params=params))
     return parse_nasdaq_bars(data, symbol, session, require_session=require_session)
+
+
+def _history_url(symbol):
+    if symbol not in {'NVDA', 'AMD', 'MSFT'}:
+        raise ValueError('Symbol outside the US focus universe')
+    return f'https://stockanalysis.com/stocks/{symbol.lower()}/history/'
+
+
+def parse_stock_analysis_bars(raw, symbol, session, days=120, *, require_session=True):
+    """Read only the historical table's JSON arrays, never scripts or after-hours quotes."""
+    html = raw.decode('utf-8')
+    if (f'rel="canonical" href="{_history_url(symbol)}"' not in html
+            or not re.search(rf'>NASDAQ: {symbol} [^<]*\bUSD<', html)):
+        raise ValueError('Stock Analysis instrument mismatch')
+    # "a" (adjusted close) is omitted when identical to "c" (close).
+    matches = list(re.finditer(r'\bcols:(\["t","o","h","l","c",(?:"a",)?"v"\]),v:', html))
+    if len(matches) != 1:
+        raise ValueError('Missing or ambiguous Stock Analysis historical table')
+    match = matches[0]
+    values, _ = json.JSONDecoder().raw_decode(html, match.end())
+    if (not isinstance(values, list) or len(values) != len(json.loads(match[1]))
+            or not all(isinstance(col, list) for col in values)):
+        raise ValueError('Invalid Stock Analysis historical columns')
+    rows = []
+    for day, o, h, low, close, *_, volume in zip(*values, strict=True):
+        # The table sometimes serializes an integer share count one float step away.
+        if (type(volume) is float and math.isfinite(volume)
+                and abs(volume - round(volume)) <= min(math.ulp(volume), 1e-6)):
+            volume = round(volume)
+        rows.append((day, {'open': o, 'high': h, 'low': low, 'close': close}, volume))
+    return _daily_bars(rows, session, days, require_session)
+
+
+def stock_analysis_bars(symbol, session, *, require_session=True):
+    raw = _public_body(_history_url(symbol), headers={'Accept': 'text/html'})
+    return parse_stock_analysis_bars(raw, symbol, session, require_session=require_session)
 
 
 def _plain(text, limit):

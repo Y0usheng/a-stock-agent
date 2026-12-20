@@ -7,7 +7,7 @@ from config import DATA_DIR, LOG_DIR
 from evals.calibration import apply_calibrator, calibration_metrics, fit_histogram_calibrator
 from evals.experiments import canonical_hash
 from servers.data_quality import event_time, market_zone
-from servers.us_research_sources import PRICE_SOURCE
+from servers.us_research_sources import PRICE_SOURCE, PRICE_SOURCES
 
 VERSION = 'us-next-session-forecast-v2'
 OUTCOMES = DATA_DIR / 'us_forecasts' / 'outcomes'
@@ -73,8 +73,9 @@ def load_forecast(path, log_dir=LOG_DIR):
     dataset = d['input_dataset']
     if (path != forecast_path(f['target_session'], log_dir) or d['market'] != 'us'
             or d['execution_mode'] != 'shadow' or d['execution']['orders_submitted'] != 0
-            or f['protocol'] != VERSION or d['data_sources'] != [PRICE_SOURCE]
+            or f['protocol'] != VERSION or len(d['data_sources']) != 1 or d['data_sources'][0] not in PRICE_SOURCES
             or d['dataset_fingerprint'] != canonical_hash(dataset)
+            or any(row.get('data_source', PRICE_SOURCE) != d['data_sources'][0] for row in dataset['snapshot'])
             or dataset['news_screen']['forecast'] != {key: value for key, value in f.items() if key != 'locked_at'}
             or {row['symbol']: row['close'] for row in dataset['snapshot']}
             != {symbol: row['close'] for symbol, row in f['references'].items()}):
@@ -83,7 +84,9 @@ def load_forecast(path, log_dir=LOG_DIR):
     return d
 
 
-def settle_forecasts(histories, observed_at, *, log_dir=LOG_DIR, outcomes=OUTCOMES):
+def settle_forecasts(histories, observed_at, *, price_source=PRICE_SOURCE, log_dir=LOG_DIR, outcomes=OUTCOMES):
+    if price_source not in PRICE_SOURCES:
+        raise ValueError('未知美股评分行情来源')
     now = event_time(observed_at, 'us')
     actual = {s: {row['date']: row['close'] for row in rows} for s, rows in histories.items()}
     for p in sorted((log_dir / 'shadow').glob('*.us-forecast-v2.us.json')):
@@ -94,6 +97,10 @@ def settle_forecasts(histories, observed_at, *, log_dir=LOG_DIR, outcomes=OUTCOM
         if output.exists() or now < event_time(f['target_close_at'], 'us'):
             continue
         if not all(day in actual.get(s, {}) for s in f['references']):
+            continue
+        if d['data_sources'] != [price_source] and any(
+                actual[s].get(f['reference_session']) != ref['close'] for s, ref in f['references'].items()):
+            print(f'美股 {day} 跨来源参考收盘价缺失或不一致，保留待评分')
             continue
         predictions = {row['symbol']: row for row in d['predictions']}
         if set(predictions) != set(f['references']):
@@ -109,7 +116,7 @@ def settle_forecasts(histories, observed_at, *, log_dir=LOG_DIR, outcomes=OUTCOM
                            'return_from_reference_pct': round((end/ref['close']-1)*100, 6)})
         body = {'protocol': VERSION, 'target_session': day, 'forecast_fingerprint': canonical_hash(d),
                 'reference_session': f['reference_session'], 'horizon_days': f['horizon_days'], 'locked_at': f['locked_at'],
-                'observed_at': now.isoformat(), 'price_source': PRICE_SOURCE, 'rows': scored}
+                'observed_at': now.isoformat(), 'price_source': price_source, 'rows': scored}
         write_log(output, {**body, 'fingerprint': canonical_hash(body)})
 
 
@@ -118,7 +125,8 @@ def feedback(cutoff, horizon_days, *, outcomes=OUTCOMES):
     for p in sorted(outcomes.glob('*.json')):
         outcome = json.loads(p.read_text(encoding='utf-8'))
         identity = outcome.pop('fingerprint')
-        if identity != canonical_hash(outcome) or outcome['protocol'] != VERSION:
+        if (identity != canonical_hash(outcome) or outcome['protocol'] != VERSION
+                or outcome['price_source'] not in PRICE_SOURCES):
             raise ValueError('美股评分回执指纹不一致')
         if outcome['horizon_days'] == horizon_days and event_time(outcome['observed_at'], 'us') <= event_time(cutoff, 'us'):
             ready.append(outcome)

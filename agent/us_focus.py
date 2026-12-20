@@ -2,11 +2,14 @@
 import asyncio
 from datetime import datetime
 
+import requests
+
 from agent.us_forecast import VERSION, direction, feedback, forecast_path, reference_session, settle_forecasts
 from config import MARKETS, NEWS_DB
 from evals.news_store import ingest_events, query_events
 from servers.data_quality import market_zone
-from servers.us_research_sources import ISSUER_FEEDS, ISSUER_SOURCES, PRICE_SOURCE, issuer_releases, nasdaq_bars
+from servers.us_research_sources import (BACKUP_PRICE_SOURCE, ISSUER_FEEDS, ISSUER_SOURCES, PRICE_SOURCE,
+                                         PRICE_SOURCES, issuer_releases, nasdaq_bars, stock_analysis_bars)
 
 SYMBOLS = ('NVDA', 'AMD', 'MSFT')
 PROMPT_VERSION = 'manager-us-focus-v3'
@@ -45,23 +48,47 @@ async def issuer_news(day, close, *, db_path=NEWS_DB):
             'data_sources': available, 'candidates': candidates}
 
 
+async def fetch_histories(completed):
+    """Keep the whole comparison on one provider, including the indicator history."""
+    failures = []
+    latest = max(completed)
+    for source, fetch in ((PRICE_SOURCE, nasdaq_bars), (BACKUP_PRICE_SOURCE, stock_analysis_bars)):
+        quotes = await asyncio.gather(*(asyncio.to_thread(fetch, s, latest, require_session=False)
+                                        for s in SYMBOLS), return_exceptions=True)
+        errors = []
+        for symbol, result in zip(SYMBOLS, quotes):
+            if isinstance(result, (requests.RequestException, ValueError, KeyError, TypeError,
+                                   AttributeError, OverflowError)):
+                errors.append(f'{symbol} {type(result).__name__}')
+            elif isinstance(result, BaseException):
+                raise result
+        if not errors:
+            histories = dict(zip(SYMBOLS, quotes))
+            day = reference_session(histories, completed)
+            if day and all(sum(row['date'] <= day for row in bars) >= 60 for bars in quotes):
+                if failures:
+                    print(f"美股行情切换至 {PRICE_SOURCES[source]}，共同参考日 {day}，原因 {' / '.join(failures)}")
+                return day, histories, source
+            errors.append('缺少近期共同收盘价或历史不足')
+        failures.append(f"{PRICE_SOURCES[source]} {', '.join(errors)}")
+    raise RuntimeError("美股真实日线不可用，已停止研究。" + " / ".join(failures))
+
+
 async def gather_forecast(window):
     import pandas as pd
     from servers.us_market_server import indicators
-    completed = list(window['completed'])
+    completed = sorted(window['completed'])
     latest = completed[-1]
-    quotes = await asyncio.gather(*(asyncio.to_thread(nasdaq_bars, s, latest, require_session=False) for s in SYMBOLS))
-    histories = dict(zip(SYMBOLS, quotes))
-    settle_forecasts(histories, datetime.now(market_zone('us')).isoformat())
+    day, histories, source = await fetch_histories(completed)
+    settle_forecasts(histories, datetime.now(market_zone('us')).isoformat(), price_source=source)
     target = window['target_session']
     if forecast_path(target).exists():
         return None
-    day = reference_session(histories, completed)
-    if day is None:
-        raise ValueError('Nasdaq 缺少共同的近期真实收盘价，无法建立预测基线')
     names = {row['symbol']: row['name'] for row in MARKETS['us']['candidate_universe']}
-    snapshot = [{**indicators(symbol, pd.DataFrame([row for row in histories[symbol] if row['date'] <= day]), PRICE_SOURCE),
-                 'name': names[symbol], 'price_basis': 'as_returned_by_exchange_historical_series'}
+    basis = ('as_returned_by_exchange_historical_series' if source == PRICE_SOURCE
+             else 'stock_analysis_close_not_adjusted_close')
+    snapshot = [{**indicators(symbol, pd.DataFrame([row for row in histories[symbol] if row['date'] <= day]), source),
+                 'name': names[symbol], 'price_basis': basis}
                 for symbol in SYMBOLS]
     news = await issuer_news(day, window['completed'][day])
     horizon = len(completed) - completed.index(day)

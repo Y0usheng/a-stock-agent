@@ -6,16 +6,90 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
+from requests import ReadTimeout
+
 from agent.evidence import build_catalog
 from agent.run_daily import run_market
 from agent.subscription_roles import SubscriptionRoles
 from agent.us_forecast import VERSION, feedback, forecast_path, forecast_window, reference_session, settle_forecasts, validate_lock
 from agent.analysis import write_log
+from agent.us_focus import SYMBOLS, fetch_histories, gather_forecast
 from evals.experiments import canonical_hash
-from servers.us_research_sources import PRICE_SOURCE, parse_issuer_feed, parse_nasdaq_bars
+from servers.us_research_sources import (BACKUP_PRICE_SOURCE, PRICE_SOURCE, parse_issuer_feed,
+                                         parse_nasdaq_bars, parse_stock_analysis_bars)
 
 
 class USFocusTests(unittest.IsolatedAsyncioTestCase):
+    def test_backup_uses_close_and_verifies_instrument_table_and_prices(self):
+        end = date(2026, 12, 18)
+        dates = [(end - timedelta(days=i)).isoformat() for i in range(65)]
+        columns = [dates, [123]*65, [130]*65, [120]*65, [125]*65, [124]*65, [1000]*65]
+
+        def page(values):
+            adjusted = '"a",' if len(values) == 7 else ''
+            return ('<link rel="canonical" href="https://stockanalysis.com/stocks/nvda/history/"/>'
+                    '<div>NASDAQ: NVDA · Real-Time Price · USD</div>'
+                    'cols:["t","o","h","l","c",' + adjusted + '"v"],v:' + json.dumps(values)).encode()
+
+        for table in (columns, columns[:5] + columns[-1:]):
+            bar = parse_stock_analysis_bars(page(table), 'NVDA', end.isoformat())[-1]
+            self.assertEqual((bar['close'], bar['volume']), (125, 1000))
+        precise = page(columns[:-1] + [[265504113.00000003]*65])
+        self.assertEqual(parse_stock_analysis_bars(precise, 'NVDA', end.isoformat())[-1]['volume'], 265504113)
+        for raw in (page(columns).replace(b'NVDA', b'AMD'), page(columns) * 2,
+                    page(columns[:-1] + [[1000.1]*65]),
+                    page([dates[:1]] + columns[1:]), page([dates[:1]*65] + columns[1:]),
+                    page(columns[:-1] + [[0]*65]), page(columns[:4] + [[131]*65] + columns[5:]),
+                    page(columns[:4] + [[float('nan')]*65] + columns[5:])):
+            with self.assertRaises(ValueError):
+                parse_stock_analysis_bars(raw, 'NVDA', end.isoformat())
+        with self.assertRaises(ValueError):
+            parse_stock_analysis_bars(page(columns), 'NVDA', '2026-12-17')
+
+    async def test_primary_lag_allowed_and_one_timeout_switches_entire_batch(self):
+        completed = ['2026-12-16', '2026-12-17', '2026-12-18']
+        bars = [{'date': (date(2026, 12, 17)-timedelta(days=i)).isoformat()} for i in range(60)]
+        backup_bars = bars + [{'date': completed[-1]}]
+        with patch('agent.us_focus.nasdaq_bars', return_value=bars) as primary, \
+                patch('agent.us_focus.stock_analysis_bars', return_value=backup_bars) as backup:
+            day, _, source = await fetch_histories(completed)
+            self.assertEqual((day, source), (completed[-2], PRICE_SOURCE))
+            backup.assert_not_called()
+            def partial_failure(symbol, session, *, require_session):
+                if symbol == 'AMD':
+                    raise ReadTimeout()
+                return bars
+            primary.side_effect = partial_failure
+            day, batch, source = await fetch_histories(completed)
+            self.assertEqual((day, source), (completed[-1], BACKUP_PRICE_SOURCE))
+            self.assertEqual(batch, dict.fromkeys(SYMBOLS, backup_bars))
+            self.assertEqual(backup.call_count, 3)
+
+    async def test_backup_reaches_indicators_and_settlement_without_model(self):
+        now = datetime(2026, 12, 18, 17, tzinfo=ZoneInfo('America/New_York'))
+        window, _ = forecast_window(now)
+        bars = [{'date': (now.date()-timedelta(days=i)).isoformat(), 'close': 200-i, 'volume': 1000}
+                for i in reversed(range(65))]
+        with patch('agent.us_focus.nasdaq_bars', side_effect=ReadTimeout()), \
+                patch('agent.us_focus.stock_analysis_bars', return_value=bars), \
+                patch('agent.us_focus.settle_forecasts') as settle, \
+                patch('agent.us_focus.forecast_path') as path, \
+                patch('agent.us_focus.issuer_news', return_value={'information_cutoff_at': now.isoformat()}), \
+                patch('agent.us_focus.feedback', return_value={}):
+            path.return_value.exists.return_value = False
+            day, snapshot, news = await gather_forecast(window)
+        self.assertEqual(day, '2026-12-18')
+        self.assertEqual(news['forecast']['target_session'], '2026-12-21')
+        self.assertEqual([row['data_source'] for row in snapshot], [BACKUP_PRICE_SOURCE]*3)
+        self.assertEqual(settle.call_args.kwargs['price_source'], BACKUP_PRICE_SOURCE)
+
+    async def test_stale_primary_and_broken_backup_stop_before_research(self):
+        with patch('agent.us_focus.nasdaq_bars', return_value=[{'date': '2026-12-16'}]), \
+                patch('agent.us_focus.stock_analysis_bars', side_effect=ReadTimeout('private details')):
+            with self.assertRaisesRegex(RuntimeError, 'Nasdaq.*Stock Analysis.*ReadTimeout') as error:
+                await fetch_histories(['2026-12-17', '2026-12-18'])
+            self.assertNotIn('private details', str(error.exception))
+
     async def test_us_technical_role_uses_real_snapshot_without_account_or_model(self):
         context = {'date': '2026-11-25', 'symbols': ['NVDA'], 'account': None,
                    'research_cutoff_at': '2026-11-27T08:00:00-05:00',
