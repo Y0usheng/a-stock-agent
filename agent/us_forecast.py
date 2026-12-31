@@ -117,6 +117,12 @@ def settle_forecasts(histories, observed_at, *, price_source=PRICE_SOURCE, log_d
         body = {'protocol': VERSION, 'target_session': day, 'forecast_fingerprint': canonical_hash(d),
                 'reference_session': f['reference_session'], 'horizon_days': f['horizon_days'], 'locked_at': f['locked_at'],
                 'observed_at': now.isoformat(), 'price_source': price_source, 'rows': scored}
+        # Bind liquidity and range checks to the very same observed close, never a later quote.
+        bars = {s: {k: r[k] for k in ('low', 'high', 'volume', 'close')}
+                for s in f['references'] for r in histories[s]
+                if r['date'] == day and {'low', 'high', 'volume'} <= r.keys()}
+        if set(bars) == set(f['references']):
+            body['bars'] = bars
         write_log(output, {**body, 'fingerprint': canonical_hash(body)})
 
 

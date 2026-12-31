@@ -6,9 +6,11 @@ param(
     [switch]$Offline,
     [switch]$Mock,
     [switch]$Publish,
-    [switch]$UsFocus
+    [switch]$UsFocus,
+    [switch]$UsPaper
 )
 $ErrorActionPreference = 'Stop'
+if ($UsPaper -and (-not $UsFocus -or $env:ASTOCK_OFFLINE -match '^(1|true|yes)$')) { throw '美股模拟账户只接受真实订阅研究。' }
 if ($Publish -and ($Market -ne 'cn' -or $Offline -or $Mock -or $env:ASTOCK_OFFLINE -match '^(1|true|yes)$')) { throw '公开发布只支持A股真实资料；不可发布离线或mock运行。' }
 if ($UsFocus -and ($Market -ne 'us' -or $Paper -or $Mock -or $Offline -or $Publish -or $Framework -ne 'langgraph' -or $ModelAccess -ne 'subscription')) { throw '美股收盘研究仅支持真实资料和本机订阅，只分析。' }
 if ($UsFocus -and $env:PYTHONUTF8 -eq '1') { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) }
@@ -31,6 +33,13 @@ try {
     & $pythonPath @runArguments *> $runLogPath
     $runExitCode = $LASTEXITCODE
     $analysisExitCode = $runExitCode
+    if ($UsPaper) {
+        # Settle older plans even if the next research round failed after scoring.
+        $paperArgs = @('-B', '-X', 'utf8', '-m', 'agent.us_paper')
+        if ($analysisExitCode -ne 0) { $paperArgs += '--settle-only' }
+        & $pythonPath @paperArgs >> $runLogPath 2>&1
+        if ($LASTEXITCODE -ne 0) { $runExitCode = $LASTEXITCODE }
+    }
     $comparisonExitCode = 0
     if ($Publish) {
         & $pythonPath scripts/refresh_trading_view.py --provider sina >> $runLogPath 2>&1

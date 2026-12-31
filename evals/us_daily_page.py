@@ -4,6 +4,7 @@ from html import escape
 from zoneinfo import ZoneInfo
 
 from agent.us_forecast import direction
+from agent.us_allocation import REASONS, STATES, fill_price, total
 from evals.public_us_forecasts import LABELS
 from servers.us_research_sources import PRICE_SOURCE, PRICE_SOURCES
 
@@ -33,10 +34,10 @@ def _hit(row, key="prediction"):
     return row[key] == direction(row["target_close"] - row["reference_close"])
 
 
-def _trend(series):
+def _trend(series, portfolio=False):
     """One point per known reference date. No interpolated trading days."""
     if len(series) < 2:
-        return '<span class="muted">首个参考收盘价</span>'
+        return '<span class="muted">累计两次结算后展示净值曲线</span>' if portfolio else '<span class="muted">首个参考收盘价</span>'
     pairs = sorted(series.items())[-16:]
     values = [price for _, price in pairs]
     lo, hi = min(values), max(values)
@@ -45,7 +46,8 @@ def _trend(series):
     points = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
     dots = "".join(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4"><title>{day} · ${v:.2f}</title></circle>'
                    for (x, y), (day, v) in zip(coords, pairs))
-    return (f'<figure><svg viewBox="0 0 151 45" role="img" aria-label="最近 {len(pairs)} 个参考日收盘走势">'
+    label = "模拟净资产" if portfolio else "参考日收盘"
+    return (f'<figure><svg viewBox="0 0 151 45" role="img" aria-label="最近 {len(pairs)} 个{label}走势">'
             f'<path d="M3 44 L{points} L147 44 Z" fill="currentColor" opacity=".09"/>'
             f'<polyline points="{points}" fill="none" stroke="currentColor" stroke-width="2.2" '
             f'stroke-linejoin="round"/>{dots}</svg>'
@@ -162,12 +164,70 @@ def _research(brief, older, rows, previous):
             f'同跨度已评分样本 {brief["samples"]} 条 · {review}。资料变化按本期与上期入选链接比较。</p></section>')
 
 
+def _portfolio(report, curve, last):
+    paper = report.get("paper")
+    if not paper:
+        return ('<p class="caption">本期没有冻结的组合计划。上次模拟结算见 '
+                f'{last}。</p>' if last else '<p class="caption">本期仅有预测记录，未生成模拟交易计划。</p>')
+    plan, result = paper["plan"], paper["result"]
+    day = report["target_session"]
+    account = result["after"] if result else plan["before"]
+    prices = {r["symbol"]: r["target_close" if result else "reference_close"] for r in report["rows"]}
+    equity = total(account, prices)
+    pnl = equity - plan["initial"]
+    if result:
+        curve[day] = equity
+    count = sum(o["qty"] != 0 for o in plan["orders"].values())
+    status = (f'已结算 · {list(result["states"].values()).count("filled")} 笔成交' if result else
+              "等待结算" if report["score_observed_at"] else f'{count} 笔待成交' if count else "本期维持原仓")
+    valuation = day if result else report["reference_session"]
+    metrics = [("模拟净资产", f"${equity:,.2f}"), ("可用现金", f'${account["cash"]:,.2f}'),
+               ("持仓市值", f'${equity-account["cash"]:,.2f}'), ("累计盈亏", f'${pnl:+,.2f}'),
+               ("累计收益率", f'{pnl/plan["initial"]:+.2%}')]
+    numbers = "".join(f'<div><small>{name}</small><b>{amount}</b></div>' for name, amount in metrics)
+    lines = []
+    for row in report["rows"]:
+        s = row["symbol"]
+        order, position = plan["orders"][s], account["positions"][s]
+        qty, held = order["qty"], position["shares"]
+        action = ("买入" if qty > 0 else "卖出") + f" {abs(qty)} 股" if qty else ("持有" if held else "观望")
+        note = REASONS[plan["targets"][s]["reason"]]
+        if order["limited"]:
+            note += " · 风控限额"
+        if result and qty:
+            state = result["states"][s]
+            action += " · " + STATES[state]
+            if state == "filled":
+                action += f' @ ${fill_price(qty, prices[s]):,.4f}'
+        elif qty:
+            bound = row["reference_close"] * (1.02 if qty > 0 else .98)
+            action += f' · {"≤" if qty > 0 else "≥"} ${bound:,.4f}'
+        holding = f'现持 {held} 股'
+        if held:
+            holding += f' · 成本 ${position["cost"]:,.2f} · 浮盈亏 ${(prices[s]-position["cost"])*held:+,.2f}'
+        lines.append(f'<div class="{s}"><b><i></i>{s}</b> {action}<small>{note}</small><small>{holding}</small></div>')
+    last_info = ""
+    if last and not result:
+        last_info = f' · 上次结算 {last}，净资产 ${curve[last]:,.2f}'
+    return (
+        f'<section class="portfolio"><div class="between section-title"><h2>美元模拟账户 · {day} '
+        f'<span class="badge {"done" if result else ""}">{status}</span></h2>'
+        f'<small>初始资金 ${plan["initial"]:,.2f} · 按 {valuation} 收盘估值</small></div>'
+        f'<div class="balances">{numbers}<div class="equity">{_trend(curve, True)}</div></div>'
+        f'<div class="stocks instructions">{"".join(lines)}</div>'
+        f'<p class="caption">计划冻结于 {_time(plan["locked_at"], "%Y-%m-%d %H:%M:%S")} 北京时间{last_info}<br>'
+        f'按目标日真实收盘价模拟撮合，单边滑点 0.03%，超出限价不成交。计划不计入持仓及收益。'
+        f'未计股息与拆股，方向命中率单独统计。</p></section>')
+
+
 def render_archive(reports, template, revision):
     # Iterate from oldest to newest. Only reference prices enter the forecast charts.
     series = {s: {} for s in NAMES}
     sections, options = [], []
     previous, older = {}, None
     scored = []
+    curve = {}
+    last = None
     for report in reversed(reports):
         day = report["target_session"]
         brief = report.get("research")
@@ -193,8 +253,11 @@ def render_archive(reports, template, revision):
         source = PRICE_SOURCES[report.get("reference_source", PRICE_SOURCE)]
         options.append(f'<option value="{day}">{day} · {status}</option>')
         hidden = "" if day == reports[0]["target_session"] else " hidden"
+        portfolio = _portfolio(report, curve, last)
+        if day in curve:
+            last = day
         sections.append(
-            f'<article data-day="{day}"{hidden}><div class="between section-title"><h2>盘前预测 '
+            f'<article data-day="{day}"{hidden}>{portfolio}<div class="between section-title"><h2>盘前预测 '
             f'<time>{day}</time> <span class="badge {"done" if done else ""}">{status}</span></h2>'
             f'<small>冻结于 {_time(report["locked_at"], "%Y-%m-%d %H:%M:%S")} 北京时间</small></div>'
             f'<div class="stocks">{"".join(stocks)}</div>'
