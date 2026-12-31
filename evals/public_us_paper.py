@@ -19,12 +19,15 @@ def _time(value):
 def validate_paper(report):
     paper = report["paper"]
     plan, result = paper["plan"], paper["result"]
-    if (set(paper) != {"plan", "result"} or set(plan) != {"policy", "initial", "locked_at", "before", "targets", "orders"}
+    fields = {"policy", "initial", "locked_at", "before", "targets", "orders"}
+    if "calibrated" in plan and plan["calibrated"] is not None:
+        fields.add("calibrated")
+    if (set(paper) != {"plan", "result"} or set(plan) != fields
             or plan["policy"] != POLICY or plan["initial"] != US["initial_cash"] or report["horizon_days"] != 1
             or not _time(report["locked_at"]) <= _time(plan["locked_at"]) < _time(report["target_open_at"])):
         raise ValueError("公开模拟计划字段或冻结时间异常")
     before = plan["before"]
-    orders = review(before, report["rows"], plan["targets"])
+    orders = review(before, report["rows"], plan["targets"], plan.get("calibrated"))
     if canonical_hash(orders) != canonical_hash(plan["orders"]):
         raise ValueError("模拟股数与独立仓位检查不符")
     if result is None:

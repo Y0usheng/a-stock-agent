@@ -126,6 +126,21 @@ def settle_forecasts(histories, observed_at, *, price_source=PRICE_SOURCE, log_d
         write_log(output, {**body, 'fingerprint': canonical_hash(body)})
 
 
+def stock_memory(receipts):
+    """Counts, not averaged confidences or unverified narrative, travel between decisions."""
+    memory = {}
+    for receipt in receipts:
+        for row in receipt['rows']:
+            item = memory.setdefault(row['symbol'], dict(n=0, hits=0, up=0, up_hits=0, last_error=None))
+            item['n'] += 1
+            item['hits'] += int(row['correct'])
+            item['up'] += int(row['predicted'] == 'up')
+            item['up_hits'] += int(row['predicted'] == 'up' and row['correct'])
+            if not row['correct']:
+                item['last_error'] = [receipt['target_session'], row['predicted'], row['actual']]
+    return memory
+
+
 def feedback(cutoff, horizon_days, *, outcomes=OUTCOMES):
     ready = []
     for p in sorted(outcomes.glob('*.json')):
@@ -135,6 +150,11 @@ def feedback(cutoff, horizon_days, *, outcomes=OUTCOMES):
                 or outcome['price_source'] not in PRICE_SOURCES):
             raise ValueError('美股评分回执指纹不一致')
         if outcome['horizon_days'] == horizon_days and event_time(outcome['observed_at'], 'us') <= event_time(cutoff, 'us'):
+            if outcomes == OUTCOMES:
+                from evals.public_us_forecasts import project_forecast, validate_public_us
+                if p.stem != outcome['target_session']:
+                    raise ValueError('美股评分回执交易日异常')
+                validate_public_us(project_forecast(forecast_path(p.stem)))
             ready.append(outcome)
     rows = [row for receipt in ready for row in receipt['rows']]
     metrics = calibration_metrics(rows)
@@ -152,7 +172,8 @@ def feedback(cutoff, horizon_days, *, outcomes=OUTCOMES):
             raw = calibration_metrics(test)['brier_score']
             calibrated = calibration_metrics(apply_calibrator(test, fit_histogram_calibrator(train)))['brier_score']
             report.update(status='comparison_complete', raw_brier=raw, candidate_brier=calibrated)
-    return {**metrics, 'accuracy': sum(r['correct'] for r in rows)/len(rows) if rows else None,
+    return {**metrics, 'per_stock': stock_memory(ready),
+            'accuracy': sum(r['correct'] for r in rows)/len(rows) if rows else None,
             'baseline_accuracy': sum(r['baseline_correct'] for r in rows)/len(rows) if rows else None,
             'baseline': 'direction_of_last_observed_daily_change', 'calibration_review': report,
             'recent': [{'target_session': r['target_session'], 'rows': r['rows']} for r in ready[-3:]]}

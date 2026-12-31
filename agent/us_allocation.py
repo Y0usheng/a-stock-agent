@@ -33,9 +33,12 @@ def check_account(account):
             raise ValueError("模拟持仓无效")
 
 
-def review(before, rows, targets):
+def review(before, rows, targets, calibrated=None):
     """Long only. Do not count proceeds from future sales as available cash."""
     check_account(before)
+    if calibrated is not None and (set(calibrated) != set(SYMBOLS) or
+            any(type(v) not in (int, float) or not 0 <= v <= 1 for v in calibrated.values())):
+        raise ValueError("置信度校准字段无效")
     if set(targets) != set(SYMBOLS):
         raise ValueError("组合经理必须覆盖完整股票池")
     prices = {r["symbol"]: r["reference_close"] for r in rows}
@@ -55,7 +58,8 @@ def review(before, rows, targets):
         delta = requested - held
         if delta > 0:
             # A weak or contrarian signal may only initiate a small research position.
-            cap = .03 if r["prediction"] != "up" or r["confidence"] < .55 else .25
+            confidence = min(r["confidence"], calibrated[s]) if calibrated else r["confidence"]
+            cap = .03 if r["prediction"] != "up" or confidence < .55 else .25
             room = floor(equity * min(cap, MAX_POSITION_PCT) / price) - held
             delta = max(0, min(delta, room, floor(equity * .05 / price), floor(cash / (price * 1.02))))
             cash -= delta * price * 1.02

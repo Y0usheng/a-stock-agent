@@ -80,7 +80,10 @@ async def gather_forecast(window):
     completed = sorted(window['completed'])
     latest = completed[-1]
     day, histories, source = await fetch_histories(completed)
-    settle_forecasts(histories, datetime.now(market_zone('us')).isoformat(), price_source=source)
+    observed = datetime.now(market_zone('us')).isoformat()
+    settle_forecasts(histories, observed, price_source=source)
+    from agent.us_performance import record_bars
+    record_bars(histories, source, observed)
     target = window['target_session']
     if forecast_path(target).exists():
         return None

@@ -46,6 +46,7 @@ def manager_instructions(market, as_of_date, symbols, version=None):
             "\n方向指目标日收盘价相对 references 中冻结参考收盘价的方向。"
             "最近一次共同收盘价可能晚一个交易日，须点明这一限制。"
             "forecast_feedback 只含预测截止前已按真实收盘评分的历史结果，用于反思误差与置信度，"
+            "per_stock 分股统计同跨度的命中和最近一次预测错误，区分个股偏差与总体表现，"
             "不得作为公司披露或把样本不足解读为验证成功。")
     if version == "manager-us-focus-v1":
         return (manager_instructions(market, as_of_date, symbols, "manager-v2") +

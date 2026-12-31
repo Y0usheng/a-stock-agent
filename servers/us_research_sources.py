@@ -13,6 +13,7 @@ import requests
 PRICE_SOURCE = 'Nasdaq historical daily OHLCV'
 BACKUP_PRICE_SOURCE = 'Stock Analysis historical daily OHLCV'
 PRICE_SOURCES = {PRICE_SOURCE: 'Nasdaq', BACKUP_PRICE_SOURCE: 'Stock Analysis'}
+BENCHMARKS = {'QQQ': 'NASDAQ', 'SPY': 'NYSEARCA'}
 ISSUER_FEEDS = {
     'NVDA': ('NVIDIA Newsroom', 'https://nvidianews.nvidia.com/releases.xml'),
     'AMD': ('AMD Investor Relations', 'https://ir.amd.com/news-events/press-releases/rss'),
@@ -70,15 +71,18 @@ def parse_nasdaq_bars(value, symbol, session, days=120, *, require_session=True)
 
 def nasdaq_bars(symbol, session, *, require_session=True):
     from config import MARKETS
-    if symbol not in {row['symbol'] for row in MARKETS['us']['candidate_universe']}:
+    if symbol not in BENCHMARKS and symbol not in {row['symbol'] for row in MARKETS['us']['candidate_universe']}:
         raise ValueError('Symbol outside the US research universe')
     start = date.fromisoformat(session) - timedelta(days=365)
-    params = {'assetclass': 'stocks', 'fromdate': start.isoformat(), 'todate': session, 'limit': 365}
+    params = {'assetclass': 'etf' if symbol in BENCHMARKS else 'stocks',
+              'fromdate': start.isoformat(), 'todate': session, 'limit': 365}
     data = json.loads(_public_body(f'https://api.nasdaq.com/api/quote/{symbol}/historical', params=params))
     return parse_nasdaq_bars(data, symbol, session, require_session=require_session)
 
 
 def _history_url(symbol):
+    if symbol in BENCHMARKS:
+        return f'https://stockanalysis.com/etf/{symbol.lower()}/history/'
     if symbol not in {'NVDA', 'AMD', 'MSFT'}:
         raise ValueError('Symbol outside the US focus universe')
     return f'https://stockanalysis.com/stocks/{symbol.lower()}/history/'
@@ -88,7 +92,7 @@ def parse_stock_analysis_bars(raw, symbol, session, days=120, *, require_session
     """Read only the historical table's JSON arrays, never scripts or after-hours quotes."""
     html = raw.decode('utf-8')
     if (f'rel="canonical" href="{_history_url(symbol)}"' not in html
-            or not re.search(rf'>NASDAQ: {symbol} [^<]*\bUSD<', html)):
+            or not re.search(rf'>{BENCHMARKS.get(symbol, "NASDAQ")}: {symbol} [^<]*\bUSD<', html)):
         raise ValueError('Stock Analysis instrument mismatch')
     # "a" (adjusted close) is omitted when identical to "c" (close).
     matches = list(re.finditer(r'\bcols:(\["t","o","h","l","c",(?:"a",)?"v"\]),v:', html))
@@ -101,6 +105,8 @@ def parse_stock_analysis_bars(raw, symbol, session, days=120, *, require_session
         raise ValueError('Invalid Stock Analysis historical columns')
     rows = []
     for day, o, h, low, close, *_, volume in zip(*values, strict=True):
+        if symbol in BENCHMARKS and date.fromisoformat(day) > date.fromisoformat(session):
+            continue  # ETF tables can include a live, partial session.
         # The table sometimes serializes an integer share count one float step away.
         if (type(volume) is float and math.isfinite(volume)
                 and abs(volume - round(volume)) <= min(math.ulp(volume), 1e-6)):

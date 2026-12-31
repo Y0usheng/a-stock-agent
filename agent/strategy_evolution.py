@@ -62,16 +62,26 @@ def load(home, pointer, cutoff):
     return entry
 
 
-def deploy(parameters, home, cutoff):
+def deploy(parameters, home, cutoff, *, market="cn"):
     """Requires an improving purged control experiment, then exercises pointer rollback."""
     import json
     home = Path(home)
     validation = parameters["validation"]
+    if market == "us":
+        # US labels are usable only when actually observed, even on early closes and delayed feeds.
+        chronological = (event_time(validation["train_last_observed"], "us")
+                         <= event_time(validation["proposed_at"], "us")
+                         < event_time(validation["test_first_decision"], "us")
+                         < event_time(validation["test_last_observed"], "us") <= event_time(cutoff, "us"))
+    elif market == "cn":
+        chronological = (market_close(validation["train_last_outcome"], "cn") < event_time(validation["test_first_decision"], "cn")
+                         and market_close(parameters["validated_until"], "cn") <= event_time(cutoff, "cn"))
+    else:
+        raise ValueError("未知策略市场")
     if (canonical_hash({k: v for k, v in parameters.items() if k != "version"}) != parameters["version"]
             or validation["status"] != "adopted" or validation["train_count"] < 30 or validation["test_count"] < 10
             or not validation["candidate_brier"] + .01 < validation["baseline_brier"]
-            or market_close(validation["train_last_outcome"], "cn") >= event_time(validation["test_first_decision"], "cn")
-            or market_close(parameters["validated_until"], "cn") > event_time(cutoff, "cn")):
+            or not chronological):
         raise ValueError("策略代码未通过时间隔离的对照实验")
     source = render(parameters["calibrator"])
     checked_function(source, parameters["calibrator"])
@@ -92,6 +102,8 @@ def deploy(parameters, home, cutoff):
     write_log(rehearsal, before)
     if json.loads(rehearsal.read_text(encoding="utf-8")) != before:
         raise ValueError("策略回滚演练失败")
+    if before["active"]:
+        load(home, before["active"], cutoff)
     write_log(active, {"active": entry["id"], "previous": before["active"]})
     return {"status": "activated", "version": entry["id"], "source": source, "tests": "passed", "control": "passed", "rollback": "passed"}
 
@@ -106,6 +118,10 @@ def healthcheck(home, cutoff):
         return {"status": "waiting_for_mature_samples"}
     try:
         pointer = json.loads(active.read_text(encoding="utf-8"))
+        if pointer == {"active": None, "previous": None}:
+            return {"status": "waiting_for_mature_samples"}
+        if not isinstance(pointer, dict):
+            raise ValueError("策略指针损坏")
     except (OSError, ValueError):
         pointer = {"active": None, "previous": None}
     if isinstance(pointer.get("active"), str) and re.fullmatch(r"[0-9a-f]{64}", pointer["active"]):
