@@ -1,13 +1,17 @@
+from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from agent.analysis import write_log
 from agent.us_forecast import VERSION, forecast_path, settle_forecasts
 from evals.experiments import canonical_hash
 from evals.public_reports import build_site, validate_archive_file
-from evals.public_us_forecasts import DIRECTORY, export_public_us, validate_public_us
+from evals.public_us_forecasts import (DIRECTORY, export_public_us, latest_us_reports, public_us_filename,
+                                       validate_public_us)
+from scripts.publish_reports import sync_us
 from servers.us_research_sources import BACKUP_PRICE_SOURCE, PRICE_SOURCE
 
 
@@ -30,6 +34,108 @@ class PublicUSForecastTests(unittest.TestCase):
                                    "rationale": "not-for-publication"} for s in refs]}
         write_log(forecast_path(target, logs), report)
         return target
+
+    def add_research(self, logs, target):
+        path = forecast_path(target, logs)
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        data = doc["input_dataset"]
+        event = {"source": "NVIDIA Blog", "url": "https://blogs.nvidia.com/blog/quarter/",
+                 "data_quality": "live", "symbol": "NVDA", "published_at": "2026-11-25T10:00:00-05:00",
+                 "first_seen_at": "2026-11-26T10:00:00-05:00", "summary": "private-body"}
+        news = data["news_screen"]
+        news.update(ok=True, offline=False, information_cutoff_at=news["forecast"]["information_cutoff_at"],
+                    forecast_feedback={"sample_count": 6, "calibration_review": {"status": "insufficient_data"}},
+                    candidates=[{"symbol": "NVDA", "top_events": [event,
+                                 {**event, "url": event["url"] + "?token=private"},
+                                 {**event, "first_seen_at": target + "T10:00:00-05:00"}]},
+                                {"symbol": "AMD", "top_events": []}, {"symbol": "MSFT", "top_events": []}])
+        for row in data["snapshot"]:
+            row.update(change_pct=-1.5, ma5=150, ma20=160, ma60=165, rsi14=50, date="2026-11-25")
+        doc["dataset_fingerprint"] = canonical_hash(data)
+        doc["predictions"][0]["rationale"] = f"观察{target}收盘方向：低于MA20，但存在反弹风险。"
+        doc["predictions"][1]["rationale"] = "本机文件 C:/private/secret"
+        write_log(path, doc)
+
+    def test_brief_is_allowlisted_and_only_adds_verified_content(self):
+        with TemporaryDirectory() as folder:
+            logs = Path(folder)
+            target = self.save_forecast(logs)
+            archive, outcomes = logs / "export", logs / "scores"
+            legacy, = export_public_us(archive, logs, outcomes)
+            self.add_research(logs, target)
+            daily, = export_public_us(archive, logs, outcomes)
+            items = daily["research"]["items"]
+            self.assertEqual(len(items[0]["releases"]), 1)
+            self.assertEqual(items[0]["note"], "低于MA20，但存在反弹风险。")
+            self.assertIsNone(items[1]["note"])
+            self.assertNotIn(b"private", validate_public_us(daily))
+            for order in ([legacy, daily], [daily, legacy]):
+                self.assertEqual(latest_us_reports(order), [daily])
+            for key, value in [("raw_news", "private"), ("note", "</script>"), ("ma20", -1)]:
+                bad = deepcopy(daily)
+                bad["research"]["items"][0][key] = value
+                with self.assertRaises(ValueError):
+                    validate_public_us(bad)
+            for key, value in [("url", "https://blogs.nvidia.com@evil.example/blog/post/"),
+                               ("url", "https://blogs.nvidia.com/blog/post/?token=private"),
+                               ("published_at", target + "T15:00:00-05:00")]:
+                bad = deepcopy(daily)
+                bad["research"]["items"][0]["releases"][0][key] = value
+                with self.assertRaises(ValueError):
+                    validate_public_us(bad)
+            bad = deepcopy(daily)
+            bad["research"]["samples"] += 1
+            with self.assertRaises(ValueError):
+                latest_us_reports([daily, bad])
+
+    def test_home_defaults_to_newest_target_and_shows_last_actuals(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            target = self.save_forecast(root)
+            self.add_research(root, target)
+            source, scores, site = root / "archive", root / "scores", root / "site"
+            histories = {s: [{"date": target, "close": price}]
+                         for s, price in (("NVDA", 149), ("AMD", 399), ("MSFT", 491))}
+            settle_forecasts(histories, target + "T14:30:00-05:00", log_dir=root, outcomes=scores)
+            first, = export_public_us(source, root, scores)
+            original = build_site(source, site)
+            later = deepcopy(first)
+            later.update(target_session="2026-11-30", target_open_at="2026-11-30T09:30:00-05:00",
+                         target_close_at="2026-11-30T16:00:00-05:00", locked_at="2026-11-30T06:00:00-05:00",
+                         score_observed_at=None, score_source=None, horizon_days=2)
+            later["rows"][0]["prediction"] = "up"
+            for row in later["rows"]:
+                row["target_close"] = None
+            (source / DIRECTORY / public_us_filename(later)).write_bytes(validate_public_us(later))
+            manifest = build_site(source, site)
+            self.assertNotEqual(original["us_revision"], manifest["us_revision"])
+            html = (site / "index.html").read_text(encoding="utf-8")
+            self.assertEqual(html, (site / "us.html").read_text(encoding="utf-8"))
+            self.assertIn('<article data-day="2026-11-30">', html)
+            self.assertIn('<article data-day="2026-11-27" hidden>', html)
+            self.assertIn("看跌 → 看涨", html)
+            self.assertIn("最近已评分", html)
+            self.assertIn("模型命中 2/3", html)
+            self.assertIn("低于MA20", html)
+            self.assertIn("cn.html", html)
+            self.assertTrue((site / "cn.html").exists())
+            self.assertNotIn("private", html)
+            changed = deepcopy(first)
+            changed["rows"][0]["target_close"] = 152
+            with self.assertRaises(ValueError):
+                latest_us_reports([first, changed])
+
+    def test_sync_only_uses_the_projected_us_records(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.save_forecast(root)
+            rows = export_public_us(root / "us-public-export", root, root / "outcomes")
+            with patch("scripts.publish_reports.DATA_DIR", root), \
+                    patch("scripts.publish_reports.export_public_us", return_value=rows), \
+                    patch("scripts.publish_reports.publish", return_value={"new_revisions": 1}) as push:
+                self.assertEqual(sync_us()["us_forecasts"], 1)
+                self.assertEqual(push.call_args.kwargs["expected_us"],
+                                 {DIRECTORY + "/" + public_us_filename(rows[0]): validate_public_us(rows[0])})
 
     def test_switch_sources_requires_same_reference_and_preserves_pending_identity(self):
         for before, after in ((PRICE_SOURCE, BACKUP_PRICE_SOURCE), (BACKUP_PRICE_SOURCE, PRICE_SOURCE)):

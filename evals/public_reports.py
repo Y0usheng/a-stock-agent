@@ -14,7 +14,8 @@ from evals.experiments import canonical_hash
 from evals.trading_view import PRICE_CACHE, _journal, analysis_logs, build_view, read_ledger, render_html
 from evals.metrics import uses_synthetic_data
 from evals.public_us_forecasts import (DIRECTORY as US_DIRECTORY, latest_us_reports, public_us_filename,
-                                      render_archive, validate_public_us)
+                                      validate_public_us)
+from evals.us_daily_page import render_archive
 from scripts.check_repository_secrets import scan_content
 from servers.data_quality import market_zone, event_time, market_close
 
@@ -319,7 +320,7 @@ def build_site(source, output):
     if output.exists():
         for existing in output.rglob("*"):
             relative = existing.relative_to(output).as_posix()
-            generated = relative in {"index.html", "us.html", "manifest.json", ".nojekyll"} or re.fullmatch(r"reports/\d{4}-\d{2}-\d{2}\.html", relative)
+            generated = relative in {"index.html", "cn.html", "us.html", "manifest.json", ".nojekyll"} or re.fullmatch(r"reports/\d{4}-\d{2}-\d{2}\.html", relative)
             if existing.is_symlink() or (existing.is_file() and not generated):
                 raise ValueError("输出目录包含非站点文件，拒绝混入部署包")
     output.mkdir(parents=True, exist_ok=True)
@@ -344,15 +345,19 @@ def build_site(source, output):
         target.write_text(html, encoding="utf-8")
         entries.append({"date": day, "href": "reports/" + day + ".html", "price_date": report["price_date"], "analysis_date": report["analysis_date"], "mode": label})
     manifest = {"schema": VERSION, "reports": entries, "revision_count": len(reports),
+                "us_revision": canonical_hash(us_reports)[:16],
                 "us_forecasts": [{"date": row["target_session"], "reference_date": row["reference_session"],
                                   "status": "scored" if row["score_observed_at"] else "pending",
                                   "href": "us.html#day-" + row["target_session"]} for row in us_reports]}
     encoded = json.dumps(manifest, ensure_ascii=False).replace("<", "\\u003c")
     templates = Path(__file__).resolve().parent.parent / "dashboard" / "templates"
     template = (templates / "archive.html").read_text(encoding="utf-8")
-    (output / "index.html").write_text(template.replace("__ARCHIVE_DATA__", encoded), encoding="utf-8")
+    cn_page = template.replace("__ARCHIVE_DATA__", encoded)
+    (output / "cn.html").write_text(cn_page, encoding="utf-8")
     us_template = (templates / "us_archive.html").read_text(encoding="utf-8")
-    (output / "us.html").write_text(render_archive(us_reports, us_template), encoding="utf-8")
+    daily = render_archive(us_reports, us_template, manifest["us_revision"])
+    (output / "us.html").write_text(daily, encoding="utf-8")
+    (output / "index.html").write_text(daily if us_reports else cn_page, encoding="utf-8")
     (output / "manifest.json").write_text(encoded, encoding="utf-8")
     (output / ".nojekyll").write_text("", encoding="utf-8")
     return manifest

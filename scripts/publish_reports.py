@@ -13,7 +13,8 @@ from agent.subscription import subscription_workspace
 from config import DATA_DIR, ROOT
 from evals.public_reports import (MAX_BYTES, build_site, make_report, read_archive_reports,
                                  report_days, validate_archive_file, write_report)
-from evals.public_us_forecasts import DIRECTORY as US_DIRECTORY, export_public_us, latest_us_reports
+from evals.public_us_forecasts import (DIRECTORY as US_DIRECTORY, export_public_us, latest_us_reports,
+                                      public_us_filename, validate_public_us)
 
 BRANCH = "public-reports"
 
@@ -37,12 +38,17 @@ def read_public_files(root):
     return files
 
 
-def publish(root, repository, *, deploy=True):
+def publish(root, repository, *, deploy=True, expected_us=None):
     # Explicit destination binding: never silently push to another repository.
     remote = command(["git", "remote", "get-url", "origin"]).decode().strip().removesuffix(".git")
     if remote not in {"https://github.com/" + repository, "git@github.com:" + repository}:
         raise ValueError("origin与指定发布仓库不一致")
     files = read_public_files(root)
+    if expected_us is not None:
+        # A dedicated US sync must never add unrelated staged files, even valid CN reports.
+        files = {name: files[name] for name in expected_us}
+        if files != expected_us:
+            raise ValueError("美股暂存内容与本轮校验结果不一致")
     heads = command(["git", "ls-remote", "--heads", "origin", "refs/heads/" + BRANCH]).decode().strip()
     parent = heads.split()[0] if heads else None
     existing = {}
@@ -91,6 +97,18 @@ def publish(root, repository, *, deploy=True):
             "deployment_requested": deploy, "site": "https://" + repository.split("/")[0] + ".github.io/" + repository.split("/")[1] + "/"}
 
 
+def sync_us():
+    """Publish existing, verified US records without invoking a model or a trading path."""
+    root = DATA_DIR / "us-public-export"
+    if root.is_symlink() or getattr(root, "is_junction", lambda: False)():
+        raise ValueError("美股公开暂存目录不能使用链接")
+    reports = export_public_us(root)
+    expected = {f"{US_DIRECTORY}/{public_us_filename(row)}": validate_public_us(row) for row in reports}
+    result = publish(root, "Y0usheng/a-stock-agent", expected_us=expected)
+    return {**result, "latest": max(r["target_session"] for r in reports), "us_forecasts": len(reports),
+            "us_scored": sum(r["score_observed_at"] is not None for r in reports)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -100,6 +118,7 @@ def main():
     export.add_argument("--output", type=Path, default=DATA_DIR / "public-export")
     export_us = sub.add_parser("export-us", help="导出已有的美股只读预测及已核验评分")
     export_us.add_argument("--output", type=Path, default=DATA_DIR / "public-export")
+    sub.add_parser("sync-us", help="仅同步已核验的美股预测、研究摘要和评分至公开分支并触发 Pages")
     build = sub.add_parser("build")
     build.add_argument("--source", type=Path, default=DATA_DIR / "public-export")
     build.add_argument("--output", type=Path, default=DATA_DIR / "pages-preview")
@@ -119,6 +138,8 @@ def main():
             reports = export_public_us(args.output)
             output = {"status": "exported", "us_forecasts": len(reports),
                       "us_scored": sum(row["score_observed_at"] is not None for row in reports)}
+        elif args.command == "sync-us":
+            output = sync_us()
         elif args.command == "build":
             manifest = build_site(args.source, args.output)
             output = {"status": "built", "dates": [row["date"] for row in manifest["reports"]],
