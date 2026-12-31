@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>美股研究日报 · 预测与复盘</title>
+<title>美股模拟投资日报 · 持仓、预测与复盘</title>
 <style>
 :root{color-scheme:dark;--bg:#0c111a;--card:#151d29;--edge:#293648;--quiet:#9fadc2;--ink:#f1f5fc;--blue:#98bdff;--aqua:#63dccc}
 *{box-sizing:border-box}
@@ -86,6 +86,17 @@ details p{border-left:2px solid var(--edge);padding-left:12px}
 .links b{color:var(--aqua);font-size:12px}
 .summary,.empty{background:#121d2b;border-radius:10px;padding:15px 20px;color:#bdcce1}
 .summary strong{color:var(--ink);margin-right:14px}
+.portfolio{margin:0 0 26px;padding:18px 20px 4px;border-radius:15px;border:1px solid #2a4a53;background:#101e29}
+.balances{display:grid;grid-template-columns:repeat(5,1fr) 155px;gap:10px;align-items:center}
+.balances b,.instructions small{display:block}
+.balances b{font-size:clamp(17px,1.6vw,23px);font-weight:600}
+.balances div:first-child b,.equity{color:var(--aqua)}
+.equity figure{width:140px}.equity .muted{font-size:12px}
+.instructions{margin-top:15px;padding:15px 0;border-block:1px solid #29404e;font-size:14px}
+.instructions b{margin-right:6px}.instructions i{height:12px}
+.instructions small{margin-top:3px}
+@media(max-width:940px){.balances{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:600px){.balances{grid-template-columns:repeat(2,1fr)}.portfolio{padding:14px 14px 2px}.equity figure{width:120px}.portfolio .badge{margin:4px 0 0}}
 footer{padding:18px 0 40px}
 footer p{margin-bottom:6px}
 @media(max-width:1020px){
@@ -123,7 +134,7 @@ footer p{margin-bottom:6px}
 <div class="navlinks"><a id="cn" href="cn.html">A 股历史档案 ↗</a><a href="https://github.com/Y0usheng/a-stock-agent">GitHub ↗</a></div>
 </nav></header>
 <main>
-<div class="toolbar"><h1>纽约交易日 · 只读研究 · 零订单</h1>
+<div class="toolbar"><h1>纽约交易日 · AI 自主模拟投资 · 仅使用虚拟资金</h1>
 <div class="controls"><button id="latest" type="button" hidden>最新</button>
 <button id="previous" aria-label="上一份日报">←</button>
 <select id="report-date" aria-label="选择目标交易日" autocomplete="off">__DATES__</select>
