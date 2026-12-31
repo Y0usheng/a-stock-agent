@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from agent.us_forecast import direction
 from agent.us_allocation import REASONS, STATES, fill_price, total
 from evals.public_us_forecasts import LABELS
+from evals.public_us_learning import STATUS
 from servers.us_research_sources import PRICE_SOURCE, PRICE_SOURCES
 
 NAMES = {"NVDA": "英伟达", "AMD": "超威半导体", "MSFT": "微软"}
@@ -155,7 +156,7 @@ def _research(brief, older, rows, previous):
                       f'<div><b>{change}</b><p>{note}</p>'
                       f'<small>{metrics} · RSI(14) {item["rsi14"]:.1f}</small>{comparison}</div>'
                       f'<div class="links">{_links(item, old)}</div></div>')
-    review = "样本不足，沿用原策略" if brief["calibration"] == "insufficient_data" else "已完成校准对照"
+    review = "历史切分检验样本不足" if brief["calibration"] == "insufficient_data" else "已完成历史切分检验"
     compare = "对比 " + older["target_session"] if older else "首份记录"
     return (f'<section><div class="between section-title"><h2>研究依据与变化</h2><small>{compare}</small></div>'
             '<div class="briefs"><div class="brief labels"><span>股票</span><span>模型判断与反证</span>'
@@ -220,6 +221,53 @@ def _portfolio(report, curve, last):
         f'未计股息与拆股，方向命中率单独统计。</p></section>')
 
 
+def _learning(report):
+    info = report.get("learning")
+    if not info:
+        return ""
+    cards = []
+    pending = mature = blocked = 0
+    for sym in NAMES:
+        stats = info["stocks"].get(sym)
+        score = f'{stats["hits"]}/{stats["n"]}' if stats else "暂无记录"
+        error = stats and stats["last_error"]
+        mistake = (f'最近误判 {error[0][5:]} · {VIEWS[error[1]]}，实际{LABELS[error[2]]}'
+                   if error else "尚无误判记录")
+        checks = []
+        for days in ("5", "20", "60"):
+            v = info["opportunities"][sym][days]
+            pending += v["pending"]
+            mature += v["n"]
+            blocked += v["blocked"]
+            if v["n"]:
+                result = f'平均 {v["mean"]:+.2f}% · 盈利 {v["wins"]}/{v["n"]}'
+            else:
+                result = "暂无到期结果"
+            checks.append(f'<small>{days} 日 · {result} · 待核 {v["pending"]}</small>')
+        calibrated = report["paper"]["plan"].get("calibrated")
+        adjustment = f'<small>本期校准置信度 {calibrated[sym]:.1%}</small>' if calibrated else ""
+        cards.append(f'<div class="{sym}"><i></i><b>{sym}</b>　单日命中 {score}'
+                     f'<small>{mistake}</small>{adjustment}<details><summary>观望试仓复盘</summary>'
+                     f'{"".join(checks)}</details></div>')
+    b = info["benchmark"]
+    comparison = '首次结算后对比账户、QQQ、SPY、三股等权和现金。'
+    if b:
+        parts = [f'{label} {b[k]:+.2f}%' if b[k] is not None else f'{label} 待核验'
+                 for k, label in (("account", "账户"), ("QQQ", "QQQ"), ("SPY", "SPY"),
+                                  ("equal", "三股等权"), ("cash", "现金"))]
+        comparison = f'{b["start"]} 至 {b["end"]}　' + "　".join(parts)
+    policy = info["strategy"]
+    control = (f' · Brier 误差 {policy["baseline"]:.4f} → {policy["candidate"]:.4f}'
+               if policy["baseline"] is not None and policy["candidate"] is not None else "")
+    return (f'<section class="learning"><div class="between section-title"><h2>经理复盘</h2>'
+            f'<small>单日样本 · 观望试仓已到期 {mature} 项，待核 {pending} 项，未成交 {blocked} 项</small></div>'
+            f'<div class="stocks">{"".join(cards)}</div><p class="comparison">{comparison}</p>'
+            f'<p>置信度策略 · {"校准已启用" if policy["active"] else "沿用原始预测"} · {STATUS[policy["status"]]}'
+            f' · 训练样本 {policy["train"]} 条（至少 30） · 未来验证 {policy["test"]} 条（至少 10）{control}</p>'
+            f'<small>每次空仓观望按现金的 1% 独立试算，跟踪 5、20、60 个交易日，不计入账户盈亏。'
+            f'基准从首次模拟结算日收盘起算，仅比较价格变化。</small></section>')
+
+
 def render_archive(reports, template, revision):
     # Iterate from oldest to newest. Only reference prices enter the forecast charts.
     series = {s: {} for s in NAMES}
@@ -253,7 +301,7 @@ def render_archive(reports, template, revision):
         source = PRICE_SOURCES[report.get("reference_source", PRICE_SOURCE)]
         options.append(f'<option value="{day}">{day} · {status}</option>')
         hidden = "" if day == reports[0]["target_session"] else " hidden"
-        portfolio = _portfolio(report, curve, last)
+        portfolio = _portfolio(report, curve, last) + _learning(report)
         if day in curve:
             last = day
         sections.append(

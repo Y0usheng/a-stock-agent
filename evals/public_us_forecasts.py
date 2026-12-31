@@ -10,6 +10,7 @@ from config import DATA_DIR, LOG_DIR
 from evals.experiments import canonical_hash
 from evals.us_brief import project_research, validate_research
 from evals.public_us_paper import project_paper, validate_paper
+from evals.public_us_learning import validate_learning
 from scripts.check_repository_secrets import scan_content
 from servers.us_research_sources import PRICE_SOURCE, PRICE_SOURCES
 
@@ -18,6 +19,7 @@ SCHEMA = "public-us-forecast-v1"
 SOURCED_SCHEMA = "public-us-forecast-v2"
 DAILY_SCHEMA = "public-us-forecast-v3"
 PAPER_SCHEMA = "public-us-forecast-v4"
+LEARNING_SCHEMA = "public-us-forecast-v5"
 IDENTITY = ("reference_session", "target_session", "horizon_days",
             "target_open_at", "target_close_at", "locked_at")
 ROW_KEYS = {"symbol", "reference_close", "prediction", "baseline", "confidence", "target_close"}
@@ -40,7 +42,7 @@ def _price(value):
 
 def validate_public_us(report):
     keys = {*IDENTITY, "schema", "score_observed_at", "rows"}
-    if report.get("schema") in (SOURCED_SCHEMA, DAILY_SCHEMA, PAPER_SCHEMA):
+    if report.get("schema") in (SOURCED_SCHEMA, DAILY_SCHEMA, PAPER_SCHEMA, LEARNING_SCHEMA):
         keys.update(("reference_source", "score_source"))
         score_source = report.get("score_source")
         if (report.get("reference_source") not in PRICE_SOURCES
@@ -48,11 +50,13 @@ def validate_public_us(report):
             raise ValueError("美股公开行情来源无效")
     elif report.get("schema") != SCHEMA:
         raise ValueError("美股公开报告版本无效")
-    if report.get("schema") in (DAILY_SCHEMA, PAPER_SCHEMA):
+    if report.get("schema") in (DAILY_SCHEMA, PAPER_SCHEMA, LEARNING_SCHEMA):
         keys.add("research")
         validate_research(report.get("research"), _timestamp, report["locked_at"])
-    if report.get("schema") == PAPER_SCHEMA:
+    if report.get("schema") in (PAPER_SCHEMA, LEARNING_SCHEMA):
         keys.add("paper")
+    if report.get("schema") == LEARNING_SCHEMA:
+        keys.add("learning")
     if set(report) != keys:
         raise ValueError("美股公开报告字段超出白名单")
     for key in ("reference_session", "target_session"):
@@ -76,8 +80,10 @@ def validate_public_us(report):
                 or not 0 <= row["confidence"] <= 1
                 or (not _price(row["target_close"]) if observed is not None else row["target_close"] is not None)):
             raise ValueError("美股公开预测或真实收盘字段无效")
-    if report["schema"] == PAPER_SCHEMA:
+    if report["schema"] in (PAPER_SCHEMA, LEARNING_SCHEMA):
         validate_paper(report)
+    if report["schema"] == LEARNING_SCHEMA:
+        validate_learning(report, _timestamp)
     data = json.dumps(report, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(data) > MAX_US_BYTES or scan_content("public-us-forecast.json", data):
         raise ValueError("美股公开报告未通过凭据扫描或大小检查")
@@ -140,7 +146,7 @@ def project_forecast(path, log_dir=LOG_DIR, outcomes=OUTCOMES):
     return report
 
 
-def export_public_us(root, log_dir=LOG_DIR, outcomes=OUTCOMES, paper_root=None):
+def export_public_us(root, log_dir=LOG_DIR, outcomes=OUTCOMES, paper_root=None, learning_root=None):
     files = []
     if paper_root is None:
         paper_root = DATA_DIR / "us_paper" if outcomes == OUTCOMES else outcomes.parent / "us_paper"
@@ -153,6 +159,10 @@ def export_public_us(root, log_dir=LOG_DIR, outcomes=OUTCOMES, paper_root=None):
         if (folder / "plan.json").exists():
             paper = project_paper(report, folder, log_dir)
             report.update(schema=PAPER_SCHEMA, paper=paper)
+            from agent.us_learning import public_snapshot
+            summary = public_snapshot(learning_root or paper_root.parent / "us_learning", report)
+            if summary:
+                report.update(schema=LEARNING_SCHEMA, learning=summary)
         files.append((output / public_us_filename(report), validate_public_us(report), report))
     if not files:
         raise ValueError("没有已保存的美股预测可以发布")
@@ -175,7 +185,7 @@ def _forecast_identity(report):
 def latest_us_reports(reports):
     """Allow a legacy revision to gain a brief and a pending one to gain its score."""
     latest, briefs, scores = {}, {}, {}
-    plans, results = {}, {}
+    plans, results, learning = {}, {}, {}
     for report in reports:
         day = report["target_session"]
         previous = latest.get(day)
@@ -189,6 +199,9 @@ def latest_us_reports(reports):
                 raise ValueError("同一交易日出现冲突的模拟计划")
             if paper["result"] and results.setdefault(day, paper["result"]) != paper["result"]:
                 raise ValueError("同一交易日出现冲突的模拟结算")
+            phase = (day, bool(paper["result"]))
+            if "learning" in report and learning.setdefault(phase, report["learning"]) != report["learning"]:
+                raise ValueError("同一模拟阶段出现冲突的学习回执")
         if report["score_observed_at"] is not None:
             score = (report["score_observed_at"], report.get("score_source", PRICE_SOURCE),
                      [row["target_close"] for row in report["rows"]])
@@ -206,4 +219,5 @@ def latest_us_reports(reports):
 
 
 def _rank(report):
-    return report["score_observed_at"] is not None, "research" in report, "paper" in report, bool(report.get("paper", {}).get("result"))
+    return (report["score_observed_at"] is not None, "research" in report, "paper" in report,
+            bool(report.get("paper", {}).get("result")), "learning" in report)
